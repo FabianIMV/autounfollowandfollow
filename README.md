@@ -60,7 +60,8 @@ python discovery.py
 ## Configuration:
 Set variables in repository settings:
 - `MAX_UNFOLLOWS_PER_RUN`: Max unfollows per day (default: 20)
-- `MAX_FOLLOWS_PER_RUN`: Max follows per day (default: 15)
+- `MAX_FOLLOWS_PER_RUN`: Max confirmed follows per run (default: 15). Follows that GitHub accepts but does not save don't count.
+- `MAX_FOLLOW_ATTEMPTS_PER_RUN`: Max follow attempts per run, including the ones GitHub doesn't save (default: 45)
 - `DELAY_SECONDS`: Seconds between actions (default: 5)
 
 ## Safety Features:

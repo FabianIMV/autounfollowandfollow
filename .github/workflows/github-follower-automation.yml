@@ -74,6 +74,7 @@ jobs:
         GITHUB_USERNAME: ${{ github.repository_owner }}
         MAX_UNFOLLOWS_PER_RUN: ${{ vars.MAX_UNFOLLOWS_PER_RUN || '20' }}
         MAX_FOLLOWS_PER_RUN: ${{ vars.MAX_FOLLOWS_PER_RUN || '15' }}
+        MAX_FOLLOW_ATTEMPTS_PER_RUN: ${{ vars.MAX_FOLLOW_ATTEMPTS_PER_RUN || '45' }}
         DELAY_SECONDS: ${{ vars.DELAY_SECONDS || '5' }}
         AUTOMATION_ACTION: ${{ github.event.inputs.action || 'both' }}
         DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}

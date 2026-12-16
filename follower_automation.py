@@ -30,6 +30,12 @@ class GitHubFollowerManager:
         # Configuraciones de seguridad
         self.max_unfollows_per_run = int(os.getenv('MAX_UNFOLLOWS_PER_RUN', '20'))
         self.max_follows_per_run = int(os.getenv('MAX_FOLLOWS_PER_RUN', '15'))
+        # Intentos máximos por corrida (los follows que GitHub no guarda no cuentan
+        # contra MAX_FOLLOWS_PER_RUN, pero sí contra este tope para no quemar la API)
+        self.max_follow_attempts_per_run = int(
+            os.getenv('MAX_FOLLOW_ATTEMPTS_PER_RUN', str(self.max_follows_per_run * 3))
+        )
+        self.verify_delay = float(os.getenv('VERIFY_DELAY_SECONDS', '2'))
         self.delay_between_actions = int(os.getenv('DELAY_SECONDS', '5'))
         self.dry_run = os.getenv('DRY_RUN', 'false').lower() == 'true'
 
@@ -126,7 +132,7 @@ class GitHubFollowerManager:
 
         return following
 
-    def follow_user(self, username: str) -> bool:
+    def follow_user(self, username: str, log_success: bool = True) -> bool:
         """Seguir a un usuario"""
         if self.dry_run:
             logger.info(f"🧪 [DRY-RUN] Seguiría a @{username}")
@@ -136,10 +142,22 @@ class GitHubFollowerManager:
         response = requests.put(url, headers=self.headers)
 
         if response.status_code == 204:
-            logger.info(f"✅ Ahora sigues a @{username}")
+            if log_success:
+                logger.info(f"✅ Ahora sigues a @{username}")
             return True
         logger.error(f"❌ Error siguiendo a @{username}: {response.status_code}")
-        return False  # ← BUG FIX: indentación corregida
+        return False
+
+    def is_following(self, username: str) -> Optional[bool]:
+        """Confirmar en GitHub si de verdad sigues a un usuario (None si no se pudo saber)"""
+        url = f"{self.base_url}/user/following/{username}"
+        response = requests.get(url, headers=self.headers)
+        if response.status_code == 204:
+            return True
+        if response.status_code == 404:
+            return False
+        logger.warning(f"⚠️  No pude verificar @{username}: {response.status_code}")
+        return None
 
     def unfollow_user(self, username: str) -> bool:
         """Dejar de seguir a un usuario"""
@@ -192,24 +210,96 @@ class GitHubFollowerManager:
         following = self.get_following()
 
         follower_usernames = {user['login'] for user in followers}
-        following_usernames = {user['login'] for user in following}
-        to_follow_back = follower_usernames - following_usernames
+        following_lower = {user['login'].lower() for user in following}
+        to_follow_back = sorted(u for u in follower_usernames if u.lower() not in following_lower)
 
+        logger.info(f"📋 Pendientes de seguir de vuelta: {len(to_follow_back)}")
         if not to_follow_back:
             logger.info("✨ Ya sigues a todos tus seguidores!")
+            self._write_summary("### Seguir de vuelta\n- Pendientes: 0, ya sigues a todos tus seguidores\n")
             return
 
-        followed_count = 0
-        for username in list(to_follow_back)[:self.max_follows_per_run]:
+        followed, not_saved, unavailable, skipped, errors = [], [], [], [], []
+        unverified = []
+        attempts = 0
+
+        for username in to_follow_back:
+            if len(followed) >= self.max_follows_per_run:
+                logger.info(f"🏁 Tope de {self.max_follows_per_run} follows confirmados alcanzado.")
+                break
+            if attempts >= self.max_follow_attempts_per_run:
+                logger.info(f"🏁 Tope de {self.max_follow_attempts_per_run} intentos alcanzado.")
+                break
+
             user_info = self.get_user_info(username)
-            if user_info and self.should_skip_user(user_info):
+            if user_info is None:
+                # Cuenta suspendida, borrada o marcada: GitHub acepta el follow pero no lo guarda
+                logger.info(f"⏭️  Saltando @{username} (cuenta no disponible en la API)")
+                unavailable.append(username)
+                continue
+            if self.should_skip_user(user_info):
+                skipped.append(username)
                 continue
 
-            if self.follow_user(username):
-                followed_count += 1
-                time.sleep(self.delay_between_actions)
+            attempts += 1
+            if not self.follow_user(username, log_success=self.dry_run):
+                errors.append(username)
+                continue
+            if self.dry_run:
+                followed.append(username)
+                continue
 
-        logger.info(f"✨ Seguiste a {followed_count} usuarios nuevos.")
+            time.sleep(self.verify_delay)
+            saved = self.is_following(username)
+            if saved is False:
+                logger.warning(f"⚠️  GitHub respondió OK pero no guardó el follow a @{username}")
+                not_saved.append(username)
+            else:
+                if saved is None:
+                    unverified.append(username)
+                    logger.info(f"✅ Ahora sigues a @{username} (sin confirmar)")
+                else:
+                    logger.info(f"✅ Ahora sigues a @{username} (confirmado)")
+                followed.append(username)
+            time.sleep(self.delay_between_actions)
+
+        processed = set(followed) | set(not_saved) | set(unavailable) | set(skipped) | set(errors)
+        remaining = len(to_follow_back) - len(processed)
+
+        logger.info(
+            f"✨ Seguiste a {len(followed)} usuarios (confirmados: {len(followed) - len(unverified)}). "
+            f"No guardados: {len(not_saved)} | No disponibles: {len(unavailable)} | "
+            f"Saltados: {len(skipped)} | Errores: {len(errors)} | Quedan sin revisar: {remaining}"
+        )
+        if not_saved:
+            logger.info(f"   🚫 No guardados: {', '.join('@' + u for u in not_saved)}")
+        if unavailable:
+            logger.info(f"   👻 No disponibles: {', '.join('@' + u for u in unavailable)}")
+
+        lines = [
+            "### Seguir de vuelta",
+            f"- Pendientes al inicio: {len(to_follow_back)}",
+            f"- Seguidos: {len(followed)}",
+            f"- GitHub no guardó el follow: {len(not_saved)}",
+            f"- Cuentas no disponibles (suspendidas o borradas): {len(unavailable)}",
+            f"- Saltados por filtros o whitelist: {len(skipped)}",
+            f"- Errores de la API: {len(errors)}",
+            f"- Sin revisar en esta corrida (quedan para la próxima): {remaining}",
+        ]
+        if not_saved:
+            lines.append(f"- No guardados: {', '.join('@' + u for u in not_saved)}")
+        self._write_summary("\n".join(lines) + "\n")
+
+    def _write_summary(self, text: str):
+        """Agregar texto al resumen de GitHub Actions si existe"""
+        path = os.getenv('GITHUB_STEP_SUMMARY')
+        if not path:
+            return
+        try:
+            with open(path, 'a') as f:
+                f.write(text)
+        except Exception as e:
+            logger.warning(f"⚠️  No pude escribir el resumen: {e}")
 
     def cleanup_non_followers(self):
         """Dejar de seguir a usuarios que no te siguen de vuelta"""
